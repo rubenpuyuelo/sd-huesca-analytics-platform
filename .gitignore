@@ -1,0 +1,31 @@
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Data lake, local DuckDB database & generated exports (reproducible via pipeline)
+data/raw/
+data/db/
+data/exports/
+*.duckdb
+*.duckdb.wal
+*.parquet
+
+# Generated local outputs (curated portfolio screenshots live in docs/assets/)
+outputs/
+
+# Early exploration / local scratch scripts
+test_huesca.py
+test_huesca_pw.py
+contexto_proyecto.md
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
