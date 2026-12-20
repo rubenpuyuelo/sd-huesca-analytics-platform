@@ -180,5 +180,14 @@ python -m src.viz.build_tv_presentation
 
 ---
 
+## Changelog & Methodological Hardening
+- **v2.6 — Stoppage-Time & Micro-Cameo ON/OFF Hardening (`src/etl/deep_analysis.py`, `src/app/dashboard.py`):**
+  - Computed real match duration (`actual_end_min`) per match from momentum, shot, and non-period incident timestamps (`time + added_time`), eliminating 90' clamping bias for late substitutes.
+  - Added configurable **micro-cameo exclusion (`stint_minutes < 10'`)** from individual ON samples without discarding those minutes from global match totals or misattributing them to OFF.
+  - Verified all `p90` metrics strictly use global **ratio-of-sums** (`SUM(xG) × 90 / SUM(minutes)`), persisted raw totals (`npxg_on_raw`, `npxga_on_raw`), and added visual low-sample guards in Streamlit prioritizing raw totals over extrapolated `p90` rates.
+  - Synchronized default filters (`11v11` + `ALL`) and dynamic matchday counters between Streamlit and the offline HTML/SVG explorer.
+
+---
+
 ## Disclaimer
 This project was developed strictly for **educational, research, and portfolio purposes** using publicly accessible match statistics. No raw scraped datasets or proprietary databases are distributed in this repository.

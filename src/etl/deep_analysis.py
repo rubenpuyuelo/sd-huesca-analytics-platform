@@ -38,16 +38,23 @@ RELIABLE_THRESHOLDS: dict[str, int] = {
     "TIED": 150,
 }
 MIN_DUO_MINUTES = 180
+MIN_STINT_MINUTES = 10.0
 
 
 def _eff_time(time_val: Any, added_val: Any) -> float:
-    """Convert (time, added_time) into a monotonic continuous clock for interval containment."""
+    """Convert (time, added_time) into a monotonic continuous clock using real 2nd-half stoppage minutes.
+
+    - 1st-half stoppage (45 + a): compressed into (45.0, 45.75] so it never overlaps 2nd-half minute 46.
+    - 2nd-half stoppage (90 + a): mapped directly to real elapsed minute `time + added_time` (e.g. 90+4 -> 94.0).
+    """
     t = float(time_val) if pd.notna(time_val) else 0.0
     a = float(added_val) if pd.notna(added_val) else 0.0
+    if a >= 100.0:  # Guard against SofaScore period sentinels (e.g. added_time=999)
+        a = 0.0
     if t == 45.0 and a > 0:
-        return 45.0 + min(a, 9.0) * 0.05
+        return 45.0 + min(a, 15.0) * 0.05
     if t >= 90.0 and a > 0:
-        return 90.0 + min(a, 15.0) * 0.05
+        return t + min(a, 20.0)
     return t
 
 
@@ -104,13 +111,14 @@ def _build_score_segments(
     for m in matches_df.itertuples(index=False):
         mid = int(m.match_id)
         huesca_home = bool(m.is_home)
+        actual_end = float(m.actual_end_min)
         mg = goals_by_match.get(mid)
 
         events: list[tuple[float, float, int, int]] = []  # (clock_min, eff_t, idx, diff_after)
         if mg is not None and not mg.empty:
             for idx, g in enumerate(mg.itertuples(index=False)):
-                t_clk = min(90.0, max(0.0, float(g.time or 0.0)))
-                t_eff = _eff_time(g.time, g.added_time)
+                t_eff = min(actual_end, max(0.0, _eff_time(g.time, g.added_time)))
+                t_clk = 45.0 if (float(g.time or 0.0) == 45.0 and pd.notna(g.added_time) and float(g.added_time) > 0) else t_eff
                 hs = int(g.home_score or 0)
                 as_ = int(g.away_score or 0)
                 diff_after = (hs - as_) if huesca_home else (as_ - hs)
@@ -122,7 +130,7 @@ def _build_score_segments(
         for ev_clk, ev_eff, _idx, new_diff in events:
             segs.append((cur_clk, ev_clk, cur_eff, ev_eff, cur_diff))
             cur_clk, cur_eff, cur_diff = ev_clk, ev_eff, new_diff
-        segs.append((cur_clk, 90.0, cur_eff, 99.0, cur_diff))
+        segs.append((cur_clk, actual_end, cur_eff, actual_end + 0.5, cur_diff))
         segments_by_match[mid] = segs
 
     return segments_by_match
@@ -240,6 +248,28 @@ def _build_stints_and_match_context(
         """
     ).df()
 
+    # Compute real match duration (`actual_end_min`) per match_id:
+    # max(90, max(momentum.minute), max(shots.time+added_time), max(non-period incidents.time+added_time))
+    actual_end_by_match: dict[int, float] = {mid: 90.0 for mid in match_ids}
+    if not mom_df.empty:
+        for mid, max_m in mom_df.groupby("match_id")["minute"].max().items():
+            if pd.notna(max_m):
+                actual_end_by_match[int(mid)] = max(actual_end_by_match[int(mid)], float(max_m))
+    if not shots_df.empty:
+        sh_eff_tmp = [_eff_time(t, a) for t, a in zip(shots_df["time"], shots_df["added_time"])]
+        for mid, max_s in pd.Series(sh_eff_tmp).groupby(shots_df["match_id"].values).max().items():
+            if pd.notna(max_s):
+                actual_end_by_match[int(mid)] = max(actual_end_by_match[int(mid)], float(max_s))
+    if not inc_df.empty:
+        valid_inc = inc_df[
+            (inc_df["incident_type"] != "period") & (inc_df["added_time"].fillna(0) < 100)
+        ]
+        if not valid_inc.empty:
+            inc_eff_tmp = [_eff_time(t, a) for t, a in zip(valid_inc["time"], valid_inc["added_time"])]
+            for mid, max_i in pd.Series(inc_eff_tmp).groupby(valid_inc["match_id"].values).max().items():
+                if pd.notna(max_i):
+                    actual_end_by_match[int(mid)] = max(actual_end_by_match[int(mid)], float(max_i))
+
     # Map earliest red card per match (for 11v11 boundary)
     red_inc = inc_df[(inc_df["incident_type"] == "card") & (inc_df["incident_class"].isin(["red", "yellowRed"]))].copy()
     first_red_by_match: dict[int, tuple[float, float]] = {}
@@ -247,8 +277,8 @@ def _build_stints_and_match_context(
 
     for r in red_inc.itertuples(index=False):
         mid = int(r.match_id)
-        t_min = min(90.0, max(0.0, float(r.time or 90.0)))
-        t_eff = _eff_time(r.time, r.added_time)
+        t_eff = min(actual_end_by_match[mid], max(0.0, _eff_time(r.time, r.added_time)))
+        t_min = 45.0 if (float(r.time or 0.0) == 45.0 and pd.notna(r.added_time) and float(r.added_time) > 0) else t_eff
         if mid not in first_red_by_match or t_eff < first_red_by_match[mid][1]:
             first_red_by_match[mid] = (t_min, t_eff)
         if pd.notna(r.player_id):
@@ -256,15 +286,18 @@ def _build_stints_and_match_context(
             if key not in player_red_by_match or t_eff < player_red_by_match[key][1]:
                 player_red_by_match[key] = (t_min, t_eff)
 
-    # Map substitutions (in/out)
+    # Map substitutions (in/out) using real stoppage-time clock
     subs_in: dict[tuple[int, int], tuple[float, float]] = {}
     subs_out: dict[tuple[int, int], tuple[float, float]] = {}
     sub_inc = inc_df[inc_df["incident_type"] == "substitution"]
     for s in sub_inc.itertuples(index=False):
         mid = int(s.match_id)
-        t_raw = float(s.time or 90.0)
-        t_clock = 45.0 if t_raw == 46.0 and pd.isna(s.added_time) else min(90.0, max(0.0, t_raw))
-        t_eff = 45.6 if t_raw == 46.0 and pd.isna(s.added_time) else _eff_time(s.time, s.added_time)
+        t_raw = float(s.time or actual_end_by_match[mid])
+        if t_raw == 46.0 and pd.isna(s.added_time):
+            t_clock, t_eff = 45.0, 45.95
+        else:
+            t_eff = min(actual_end_by_match[mid], max(0.0, _eff_time(s.time, s.added_time)))
+            t_clock = 45.0 if (t_raw == 45.0 and pd.notna(s.added_time) and float(s.added_time) > 0) else t_eff
         if pd.notna(s.player_in_id):
             subs_in[(mid, int(s.player_in_id))] = (t_clock, t_eff)
         if pd.notna(s.player_out_id):
@@ -276,16 +309,17 @@ def _build_stints_and_match_context(
         pid = int(row.player_id)
         starter = bool(row.starter)
         mins_reported = float(row.minutes_played or 0)
+        actual_end = actual_end_by_match[mid]
 
         if starter:
             min_in, eff_in = 0.0, 0.0
         elif (mid, pid) in subs_in:
             min_in, eff_in = subs_in[(mid, pid)]
         else:
-            min_in = max(0.0, 90.0 - mins_reported)
+            min_in = max(0.0, actual_end - mins_reported)
             eff_in = min_in
 
-        min_out, eff_out = 90.0, 99.0
+        min_out, eff_out = actual_end, actual_end + 0.5
         if (mid, pid) in subs_out:
             min_out, eff_out = subs_out[(mid, pid)]
         if (mid, pid) in player_red_by_match:
@@ -294,14 +328,15 @@ def _build_stints_and_match_context(
                 min_out, eff_out = r_min, r_eff
 
         if min_out < min_in:
-            min_out = min(90.0, min_in + mins_reported)
+            min_out = min(actual_end, min_in + mins_reported)
             eff_out = max(eff_in, min_out)
 
         stint_mins = max(1.0, min_out - min_in) if mins_reported > 0 else 0.0
+        is_micro = bool(0.0 < stint_mins < MIN_STINT_MINUTES)
 
         has_red = mid in first_red_by_match
-        red_min = first_red_by_match[mid][0] if has_red else 90.0
-        red_eff = first_red_by_match[mid][1] if has_red else 99.0
+        red_min = first_red_by_match[mid][0] if has_red else actual_end
+        red_eff = first_red_by_match[mid][1] if has_red else (actual_end + 0.5)
         min_11v11 = max(0.0, min(min_out, red_min) - min_in)
 
         stint_rows.append(
@@ -312,11 +347,13 @@ def _build_stints_and_match_context(
                 "team_id": int(row.team_id),
                 "tactical_role": row.tactical_role,
                 "starter": starter,
+                "actual_end_min": round(actual_end, 1),
                 "min_in": round(min_in, 1),
                 "min_out": round(min_out, 1),
                 "eff_in": round(eff_in, 3),
                 "eff_out": round(eff_out, 3),
                 "stint_minutes": round(stint_mins, 1),
+                "is_micro_cameo": is_micro,
                 "reported_minutes": int(mins_reported),
                 "red_card_in_match": has_red,
                 "first_red_min": round(red_min, 1),
@@ -339,8 +376,13 @@ def _build_stints_and_match_context(
     stints_df = pd.DataFrame(stint_rows)
 
     matches_df = matches_df.copy()
-    matches_df["first_red_min"] = matches_df["match_id"].map(lambda m: first_red_by_match[int(m)][0] if int(m) in first_red_by_match else 90.0)
-    matches_df["first_red_eff"] = matches_df["match_id"].map(lambda m: first_red_by_match[int(m)][1] if int(m) in first_red_by_match else 99.0)
+    matches_df["actual_end_min"] = matches_df["match_id"].map(lambda m: round(actual_end_by_match[int(m)], 1))
+    matches_df["first_red_min"] = matches_df["match_id"].map(
+        lambda m: first_red_by_match[int(m)][0] if int(m) in first_red_by_match else actual_end_by_match[int(m)]
+    )
+    matches_df["first_red_eff"] = matches_df["match_id"].map(
+        lambda m: first_red_by_match[int(m)][1] if int(m) in first_red_by_match else (actual_end_by_match[int(m)] + 0.5)
+    )
 
     shots_df = shots_df.copy()
     shots_df["eff_t"] = [_eff_time(t, a) for t, a in zip(shots_df["time"], shots_df["added_time"])]
@@ -363,8 +405,16 @@ def _compute_on_off_exact(
     shots_df: pd.DataFrame,
     mom_df: pd.DataFrame,
     segments_by_match: dict[int, list[tuple[float, float, float, float, int]]],
+    exclude_micro_cameos: bool = True,
+    min_stint_minutes: float = MIN_STINT_MINUTES,
 ) -> pd.DataFrame:
-    """Compute minute-by-minute True On/Off across filter_mode (ALL, 11v11) x score_scope (ALL, NEUTRAL_CLOSE, TIED)."""
+    """Compute minute-by-minute True On/Off across filter_mode (ALL, 11v11) x score_scope (ALL, NEUTRAL_CLOSE, TIED).
+
+    - Uses real match duration (`actual_end_min`) including 2nd-half stoppage time.
+    - All per-90 metrics are strictly ratio-of-sums: `SUM(metric) * 90.0 / SUM(minutes)`.
+    - Optionally excludes individual micro-cameos (`stint_minutes < min_stint_minutes`) from the player's ON
+      sample without deleting those minutes from the global match or misattributing them to OFF.
+    """
     players = stints_df[["player_id", "player_name", "tactical_role"]].drop_duplicates().sort_values("player_name")
     stint_lookup = {(int(r.match_id), int(r.player_id)): r for r in stints_df.itertuples(index=False)}
 
@@ -393,6 +443,8 @@ def _compute_on_off_exact(
                 pid = int(p.player_id)
                 min_on = 0.0
                 min_off = 0.0
+                micro_cameos_excl = 0
+                micro_min_excl = 0.0
                 win_min_on = draw_min_on = lose_min_on = neutral_min_on = 0.0
                 home_min_on = home_min_off = 0.0
                 opp_str_on = opp_str_off = 0.0
@@ -406,19 +458,27 @@ def _compute_on_off_exact(
                     mid = int(m.match_id)
                     is_home = 1.0 if bool(m.is_home) else 0.0
                     opp_npxgd = float(m.opp_season_npxgd) if pd.notna(m.opp_season_npxgd) else 0.0
+                    actual_end = float(m.actual_end_min)
 
-                    elig_min_end = 90.0 if filter_mode == "ALL" else float(m.first_red_min)
-                    elig_eff_end = 99.0 if filter_mode == "ALL" else float(m.first_red_eff)
+                    elig_min_end = actual_end if filter_mode == "ALL" else float(m.first_red_min)
+                    elig_eff_end = (actual_end + 0.5) if filter_mode == "ALL" else float(m.first_red_eff)
 
                     st = stint_lookup.get((mid, pid))
-                    has_stint = (st is not None) and (float(st.min_in) < elig_min_end)
-                    if has_stint:
+                    has_raw_stint = (st is not None) and (float(st.min_in) < elig_min_end)
+                    if has_raw_stint:
                         p_in_min = float(st.min_in)
                         p_out_min = min(float(st.min_out), elig_min_end)
                         p_in_eff = float(st.eff_in)
                         p_out_eff = min(float(st.eff_out), elig_eff_end)
+                        is_micro = bool(exclude_micro_cameos and float(st.stint_minutes) < min_stint_minutes)
+                        if is_micro:
+                            micro_cameos_excl += 1
+                            micro_min_excl += max(0.0, p_out_min - p_in_min)
                     else:
                         p_in_min = p_out_min = p_in_eff = p_out_eff = -1.0
+                        is_micro = False
+
+                    include_on = has_raw_stint and (not is_micro)
 
                     # Exact duration overlap per score segment within [0, elig_min_end]
                     m_on = 0.0
@@ -430,28 +490,26 @@ def _compute_on_off_exact(
                             continue
                         seg_dur = seg_e - seg_s
 
-                        # Track game-state % over ALL eligible ON minutes (independent of score_scope filter)
-                        if has_stint:
-                            ov_all = max(0.0, min(p_out_min, seg_e) - max(p_in_min, seg_s))
-                            if ov_all > 0.0:
-                                if diff > 0:
-                                    win_min_on += ov_all
-                                elif diff < 0:
-                                    lose_min_on += ov_all
-                                else:
-                                    draw_min_on += ov_all
-                                if abs(diff) <= 1:
-                                    neutral_min_on += ov_all
+                        ov_raw = max(0.0, min(p_out_min, seg_e) - max(p_in_min, seg_s)) if has_raw_stint else 0.0
+
+                        # Track game-state % over valid ON minutes (independent of score_scope filter)
+                        if include_on and ov_raw > 0.0:
+                            if diff > 0:
+                                win_min_on += ov_raw
+                            elif diff < 0:
+                                lose_min_on += ov_raw
+                            else:
+                                draw_min_on += ov_raw
+                            if abs(diff) <= 1:
+                                neutral_min_on += ov_raw
 
                         if not _diff_in_scope(diff, score_scope):
                             continue
 
-                        if has_stint:
-                            ov = max(0.0, min(p_out_min, seg_e) - max(p_in_min, seg_s))
-                        else:
-                            ov = 0.0
-                        m_on += ov
-                        m_off += max(0.0, seg_dur - ov)
+                        if include_on:
+                            m_on += ov_raw
+                        # OFF strictly excludes any minute the player was actually on the pitch (even micro-cameos)
+                        m_off += max(0.0, seg_dur - ov_raw)
 
                     min_on += m_on
                     min_off += m_off
@@ -467,7 +525,11 @@ def _compute_on_off_exact(
                         for sh in elig_shots.itertuples(index=False):
                             if not _diff_in_scope(int(sh.pre_diff), score_scope):
                                 continue
-                            is_on = has_stint and (p_in_eff <= sh.eff_t <= p_out_eff)
+                            in_actual_stint = has_raw_stint and (p_in_eff <= sh.eff_t <= p_out_eff)
+                            if in_actual_stint and is_micro:
+                                # Skip micro-cameo shot from player's ON sample without misattributing to OFF
+                                continue
+                            is_on = include_on and in_actual_stint
                             is_np = not bool(sh.is_pen)
                             if sh.is_huesca:
                                 if is_on:
@@ -497,20 +559,19 @@ def _compute_on_off_exact(
                         elif score_scope == "TIED":
                             elig_mom = elig_mom[elig_mom["pre_diff"] == 0]
                         if not elig_mom.empty:
-                            if has_stint:
+                            if has_raw_stint:
                                 on_mask = (elig_mom["minute"] >= p_in_eff) & (elig_mom["minute"] <= p_out_eff)
-                                mom_on_vals.extend(elig_mom.loc[on_mask, "huesca_mom"].tolist())
+                                if include_on:
+                                    mom_on_vals.extend(elig_mom.loc[on_mask, "huesca_mom"].tolist())
                                 mom_off_vals.extend(elig_mom.loc[~on_mask, "huesca_mom"].tolist())
                             else:
                                 mom_off_vals.extend(elig_mom["huesca_mom"].tolist())
 
-                n90_on = min_on / 90.0 if min_on > 0 else np.nan
-                n90_off = min_off / 90.0 if min_off > 0 else np.nan
-
-                npxg_p90_on = npxg_on / n90_on if min_on > 0 else np.nan
-                npxg_p90_off = npxg_off / n90_off if min_off > 0 else np.nan
-                npxga_p90_on = npxga_on / n90_on if min_on > 0 else np.nan
-                npxga_p90_off = npxga_off / n90_off if min_off > 0 else np.nan
+                # Strictly ratio of global sums: SUM(metric) * 90.0 / SUM(minutes)
+                npxg_p90_on = (npxg_on * 90.0 / min_on) if min_on > 0 else np.nan
+                npxg_p90_off = (npxg_off * 90.0 / min_off) if min_off > 0 else np.nan
+                npxga_p90_on = (npxga_on * 90.0 / min_on) if min_on > 0 else np.nan
+                npxga_p90_off = (npxga_off * 90.0 / min_off) if min_off > 0 else np.nan
                 npxgd_p90_on = npxg_p90_on - npxga_p90_on if min_on > 0 else np.nan
                 npxgd_p90_off = npxg_p90_off - npxga_p90_off if min_off > 0 else np.nan
 
@@ -525,8 +586,15 @@ def _compute_on_off_exact(
                         "tactical_role": p.tactical_role,
                         "min_on": round(min_on, 1),
                         "min_off": round(min_off, 1),
+                        "micro_cameos_excluded": int(micro_cameos_excl),
+                        "micro_cameo_min_excluded": round(micro_min_excl, 1),
                         "reliable_threshold": rel_thr,
                         "reliable_sample": bool((min_on >= rel_thr) and (min_off >= rel_thr)),
+                        "npxg_on_raw": round(npxg_on, 3),
+                        "npxga_on_raw": round(npxga_on, 3),
+                        "npxgd_on_raw": round(npxg_on - npxga_on, 3),
+                        "npxg_off_raw": round(npxg_off, 3),
+                        "npxga_off_raw": round(npxga_off, 3),
                         "npxg_p90_on": round(npxg_p90_on, 3) if pd.notna(npxg_p90_on) else None,
                         "npxg_p90_off": round(npxg_p90_off, 3) if pd.notna(npxg_p90_off) else None,
                         "delta_npxg_p90": round(npxg_p90_on - npxg_p90_off, 3) if pd.notna(npxg_p90_on) and pd.notna(npxg_p90_off) else None,
@@ -536,10 +604,10 @@ def _compute_on_off_exact(
                         "npxgd_p90_on": round(npxgd_p90_on, 3) if pd.notna(npxgd_p90_on) else None,
                         "npxgd_p90_off": round(npxgd_p90_off, 3) if pd.notna(npxgd_p90_off) else None,
                         "delta_npxgd_p90": round(npxgd_p90_on - npxgd_p90_off, 3) if pd.notna(npxgd_p90_on) and pd.notna(npxgd_p90_off) else None,
-                        "shots_for_p90_on": round(sf_on / n90_on, 2) if min_on > 0 else None,
-                        "shots_for_p90_off": round(sf_off / n90_off, 2) if min_off > 0 else None,
-                        "shots_against_p90_on": round(sa_on / n90_on, 2) if min_on > 0 else None,
-                        "shots_against_p90_off": round(sa_off / n90_off, 2) if min_off > 0 else None,
+                        "shots_for_p90_on": round(sf_on * 90.0 / min_on, 2) if min_on > 0 else None,
+                        "shots_for_p90_off": round(sf_off * 90.0 / min_off, 2) if min_off > 0 else None,
+                        "shots_against_p90_on": round(sa_on * 90.0 / min_on, 2) if min_on > 0 else None,
+                        "shots_against_p90_off": round(sa_off * 90.0 / min_off, 2) if min_off > 0 else None,
                         "momentum_avg_on": round(float(np.mean(mom_on_vals)), 2) if mom_on_vals else None,
                         "momentum_avg_off": round(float(np.mean(mom_off_vals)), 2) if mom_off_vals else None,
                         "home_pct_on": round((home_min_on / min_on) * 100.0, 1) if min_on > 0 else None,
@@ -659,8 +727,9 @@ def _compute_duo_impact(
                     if st1 is None or st2 is None:
                         continue
 
-                    elig_min_end = 90.0 if filter_mode == "ALL" else float(m.first_red_min)
-                    elig_eff_end = 99.0 if filter_mode == "ALL" else float(m.first_red_eff)
+                    actual_end = float(m.actual_end_min)
+                    elig_min_end = actual_end if filter_mode == "ALL" else float(m.first_red_min)
+                    elig_eff_end = (actual_end + 0.5) if filter_mode == "ALL" else float(m.first_red_eff)
 
                     o_in_min = max(float(st1.min_in), float(st2.min_in))
                     o_out_min = min(float(st1.min_out), float(st2.min_out), elig_min_end)
@@ -878,9 +947,11 @@ def _compute_player_match_on_off(
             min_out = float(st.min_out) if played else None
             eff_in = float(st.eff_in) if played else -1.0
             eff_out = float(st.eff_out) if played else -1.0
+            actual_end = float(m.actual_end_min)
             min_on = float(st.stint_minutes) if played else 0.0
-            min_off = max(0.0, 90.0 - min_on)
+            min_off = max(0.0, actual_end - min_on)
             min_on_11 = float(st.min_11v11) if played else 0.0
+            is_micro = bool(st.is_micro_cameo) if played else False
 
             npxg_on = npxga_on = npxg_off = npxga_off = 0.0
             sf_on = sa_on = sf_off = sa_off = 0
@@ -940,8 +1011,10 @@ def _compute_player_match_on_off(
                     "opp_season_npxgd": round(float(m.opp_season_npxgd), 2) if pd.notna(m.opp_season_npxgd) else 0.0,
                     "opp_difficulty": difficulty_tier,
                     "opp_archetype": str(m.opp_archetype),
-                    "red_card_in_match": bool(m.first_red_min < 90.0),
+                    "red_card_in_match": bool(m.first_red_min < m.actual_end_min),
+                    "actual_end_min": round(actual_end, 1),
                     "played": played,
+                    "is_micro_cameo": is_micro,
                     "starter": bool(st.starter) if played else False,
                     "min_in": min_in,
                     "min_out": min_out,

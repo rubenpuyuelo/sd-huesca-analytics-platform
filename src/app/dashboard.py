@@ -1131,11 +1131,23 @@ def render_tab_deep_analysis() -> None:
     prow = on_off_df[on_off_df["player_name"] == sel_p].iloc[0]
     srow = style_df[style_df["player_name"] == sel_p].iloc[0]
 
-    # Automatic bias & sample alerts (including game-state skew)
+    # Automatic bias & sample alerts (including game-state skew & micro-cameo filtering)
+    is_rel = bool(prow["reliable_sample"])
+    mc_excl = int(prow.get("micro_cameos_excluded", 0) or 0)
+    mc_min = float(prow.get("micro_cameo_min_excluded", 0.0) or 0.0)
+
     alerts: list[str] = []
-    if not bool(prow["reliable_sample"]):
+    if not is_rel:
         alerts.append(
-            f"⚠️ **Muestra reducida ({score_scope}):** {int(prow['min_on'])}' ON / {int(prow['min_off'])}' OFF (umbral fiable: ≥{int(prow['reliable_threshold'])}' en ambos)."
+            f"⚠️ **Muestra reducida ({score_scope}):** {int(prow['min_on'])}' ON / {int(prow['min_off'])}' OFF "
+            f"(umbral fiable: ≥{int(prow['reliable_threshold'])}' en ambos). **Se priorizan los totales brutos** "
+            f"(`NPxG ON = {prow['npxg_on_raw']:.2f}`, `NPxGA ON = {prow['npxga_on_raw']:.2f}`, saldo `{prow['npxgd_on_raw']:+.2f}`) "
+            f"porque extrapolar a `p90` con pocos minutos amplifica el ruido."
+        )
+    if mc_excl > 0:
+        alerts.append(
+            f"🛡️ **Protección anti micro-cameos:** se excluyeron **{mc_excl}** tramo(s) individual(es) de <10' reales "
+            f"({mc_min:.1f}' totales) del cálculo ON para evitar distorsiones de cambios en el 88'–90+."
         )
     if pd.notna(prow["home_pct_on"]) and pd.notna(prow["home_pct_off"]):
         home_gap = float(prow["home_pct_on"]) - float(prow["home_pct_off"])
@@ -1162,28 +1174,49 @@ def render_tab_deep_analysis() -> None:
     m1.metric(
         "Minutos ON / OFF",
         f"{int(prow['min_on'])}' / {int(prow['min_off'])}'",
-        f"Rol: {prow['tactical_role']}",
-        help="Minutos exactos disputados con el jugador en el campo (ON) frente a sin él (OFF) dentro del modo y alcance de marcador elegidos.",
+        f"Rol: {prow['tactical_role']}" + (f" · -{mc_excl} cameo" if mc_excl > 0 else ""),
+        help="Minutos reales (incluyendo descuento) con el jugador en el campo (ON, excluyendo micro-cameos <10') frente a sin él (OFF).",
     )
-    m2.metric(
-        "Δ NPxGD / 90",
-        f"{prow['delta_npxgd_p90']:+.3f}" if pd.notna(prow["delta_npxgd_p90"]) else "—",
-        f"ON {prow['npxgd_p90_on']:+.2f} vs OFF {prow['npxgd_p90_off']:+.2f}" if pd.notna(prow["npxgd_p90_on"]) and pd.notna(prow["npxgd_p90_off"]) else "",
-        help="Diferencia en el saldo NPxGD/90 del equipo con el jugador ON menos OFF. Positivo = el Huesca domina más el partido con él en el campo.",
-    )
-    m3.metric(
-        "Δ NPxG / 90",
-        f"{prow['delta_npxg_p90']:+.3f}" if pd.notna(prow["delta_npxg_p90"]) else "—",
-        f"ON {prow['npxg_p90_on']:.2f} vs OFF {prow['npxg_p90_off']:.2f}" if pd.notna(prow["npxg_p90_on"]) and pd.notna(prow["npxg_p90_off"]) else "",
-        help="Diferencia en ataque sin penaltis (NPxG/90) del equipo con el jugador ON menos OFF. Positivo = el equipo genera más peligro con él.",
-    )
-    m4.metric(
-        "Δ NPxGA / 90",
-        f"{prow['delta_npxga_p90']:+.3f}" if pd.notna(prow["delta_npxga_p90"]) else "—",
-        f"ON {prow['npxga_p90_on']:.2f} vs OFF {prow['npxga_p90_off']:.2f}" if pd.notna(prow["npxga_p90_on"]) and pd.notna(prow["npxga_p90_off"]) else "",
-        delta_color="inverse",
-        help="Diferencia en peligro concedido sin penaltis (NPxGA/90) con el jugador ON menos OFF. Negativo (verde) = el equipo concede menos con él.",
-    )
+    if is_rel:
+        m2.metric(
+            "Δ NPxGD / 90",
+            f"{prow['delta_npxgd_p90']:+.3f}" if pd.notna(prow["delta_npxgd_p90"]) else "—",
+            f"ON {prow['npxgd_p90_on']:+.2f} vs OFF {prow['npxgd_p90_off']:+.2f}" if pd.notna(prow["npxgd_p90_on"]) and pd.notna(prow["npxgd_p90_off"]) else "",
+            help=f"Razón de sumas globales (SUM×90/min). Totales brutos ON: {prow['npxg_on_raw']:.2f} F − {prow['npxga_on_raw']:.2f} C = {prow['npxgd_on_raw']:+.2f}.",
+        )
+        m3.metric(
+            "Δ NPxG / 90",
+            f"{prow['delta_npxg_p90']:+.3f}" if pd.notna(prow["delta_npxg_p90"]) else "—",
+            f"ON {prow['npxg_p90_on']:.2f} vs OFF {prow['npxg_p90_off']:.2f}" if pd.notna(prow["npxg_p90_on"]) and pd.notna(prow["npxg_p90_off"]) else "",
+            help=f"NPxG bruto ON: {prow['npxg_on_raw']:.2f} (en {int(prow['min_on'])}') | OFF: {prow['npxg_off_raw']:.2f}.",
+        )
+        m4.metric(
+            "Δ NPxGA / 90",
+            f"{prow['delta_npxga_p90']:+.3f}" if pd.notna(prow["delta_npxga_p90"]) else "—",
+            f"ON {prow['npxga_p90_on']:.2f} vs OFF {prow['npxga_p90_off']:.2f}" if pd.notna(prow["npxga_p90_on"]) and pd.notna(prow["npxga_p90_off"]) else "",
+            delta_color="inverse",
+            help=f"NPxGA bruto ON: {prow['npxga_on_raw']:.2f} (en {int(prow['min_on'])}') | OFF: {prow['npxga_off_raw']:.2f}. Negativo (verde) = concede menos con él.",
+        )
+    else:
+        m2.metric(
+            "NPxGD bruto ON",
+            f"{prow['npxgd_on_raw']:+.2f}",
+            f"⚠️ extrap. Δ/90: {prow['delta_npxgd_p90']:+.2f}" if pd.notna(prow["delta_npxgd_p90"]) else "Sin muestra ON",
+            help="Muestra reducida: se muestra el saldo bruto acumulado (NPxG ON − NPxGA ON) en lugar de priorizar la extrapolación por 90 minutos.",
+        )
+        m3.metric(
+            "NPxG bruto ON",
+            f"{prow['npxg_on_raw']:.2f}",
+            f"⚠️ extrap. ON/90: {prow['npxg_p90_on']:.2f}" if pd.notna(prow["npxg_p90_on"]) else "Sin muestra ON",
+            help="Peligro ofensivo real acumulado (sin penaltis) mientras este jugador estuvo sobre el césped.",
+        )
+        m4.metric(
+            "NPxGA bruto ON",
+            f"{prow['npxga_on_raw']:.2f}",
+            f"⚠️ extrap. ON/90: {prow['npxga_p90_on']:.2f}" if pd.notna(prow["npxga_p90_on"]) else "Sin muestra ON",
+            delta_color="off",
+            help="Peligro defensivo real concedido (sin penaltis) mientras este jugador estuvo sobre el césped.",
+        )
     m5.metric(
         "Momentum ON / OFF",
         f"{prow['momentum_avg_on']:+.1f}" if pd.notna(prow["momentum_avg_on"]) else "—",
@@ -1216,16 +1249,19 @@ def render_tab_deep_analysis() -> None:
     st.dataframe(style_tbl, use_container_width=True, hide_index=True)
 
     # Deep match-by-match drill-down for the selected player
-    st.markdown(f"**📋 Desglose partido a partido de {sel_p} (J1–J16: Casa/Fuera, dureza y estilo del rival)**")
-    pm_filter = st.radio(
-        "Filtrar partidos del jugador:",
-        ["Todos (16)", "Donde jugó", "Donde NO jugó", "Solo Casa", "Solo Fuera", "Rivales Top-6"],
-        horizontal=True,
-        key="pm_oo_filter",
-    )
     pm_df = query_df(
         "SELECT * FROM v_huesca_player_match_on_off WHERE player_name = ? ORDER BY round_number",
         [sel_p],
+    )
+    n_pm = len(pm_df)
+    r_max_pm = int(pm_df["round_number"].max()) if not pm_df.empty else 16
+    st.markdown(f"**📋 Desglose partido a partido de {sel_p} (J1–J{r_max_pm}: Casa/Fuera, dureza y estilo del rival)**")
+    all_pm_lbl = f"Todos ({n_pm})"
+    pm_filter = st.radio(
+        "Filtrar partidos del jugador:",
+        [all_pm_lbl, "Donde jugó", "Donde NO jugó", "Solo Casa", "Solo Fuera", "Rivales Top-6"],
+        horizontal=True,
+        key="pm_oo_filter",
     )
     if pm_filter == "Donde jugó":
         pm_df = pm_df[pm_df["played"]]
@@ -1286,15 +1322,16 @@ def render_tab_deep_analysis() -> None:
 
         # Deep match-by-match drill-down for the selected CB / DM_CM pair
         sel_duo = st.selectbox("Inspeccionar partido a partido de una pareja:", duo_df["duo_label"].tolist(), key="sel_duo_drill")
-        dm_filter = st.radio(
-            "Filtrar partidos de la pareja:",
-            ["Todos (16)", "Jugaron JUNTOS", "Separados", "Solo Casa", "Solo Fuera", "Rivales Top-6"],
-            horizontal=True,
-            key="dm_oo_filter",
-        )
         dm_df = query_df(
             "SELECT * FROM v_huesca_duo_match_on_off WHERE duo_label = ? ORDER BY round_number",
             [sel_duo],
+        )
+        all_dm_lbl = f"Todos ({len(dm_df)})"
+        dm_filter = st.radio(
+            "Filtrar partidos de la pareja:",
+            [all_dm_lbl, "Jugaron JUNTOS", "Separados", "Solo Casa", "Solo Fuera", "Rivales Top-6"],
+            horizontal=True,
+            key="dm_oo_filter",
         )
         if dm_filter == "Jugaron JUNTOS":
             dm_df = dm_df[dm_df["played_together"]]

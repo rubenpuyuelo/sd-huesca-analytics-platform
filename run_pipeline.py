@@ -27,6 +27,7 @@ from src.etl.prematch_scouting import run_prematch_scouting
 from src.etl.team_styles import build_team_playstyles
 from src.etl.scouting_engine import run_scouting_engine
 from src.scraper.ingest_league import run_ingestion
+from src.viz.build_tv_onoff_html import build_offline_tv_html
 from src.viz.generate_report_pack import generate_huesca_pack
 
 logging.basicConfig(
@@ -184,8 +185,9 @@ def main() -> None:
     build_team_playstyles(db_path=DB_PATH, export_csv=not args.no_csv)
 
     if not args.skip_viz:
-        logger.info("[8/8] Generating SD Huesca tactical visual pack...")
+        logger.info("[8/8] Generating SD Huesca tactical visual pack & offline TV HTML...")
         generate_huesca_pack()
+        build_offline_tv_html(db_path=DB_PATH)
     else:
         logger.info("[8/8] Skipping visual pack (--skip-viz).")
 

@@ -268,7 +268,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div class="top-banner">
   <div>
     <h1>⚽ SD Huesca — ¿Cómo cambia el equipo CON cada jugador y pareja?</h1>
-    <p>Primera Federación Grupo 2 (J1–J16) · Pincha en cualquier jugador/pareja y luego en cualquier partido para ver su curva de Momentum exacta</p>
+    <p>Primera Federación Grupo 2 (__ROUND_RANGE__) · Pincha en cualquier jugador/pareja y luego en cualquier partido para ver su curva de Momentum exacta</p>
   </div>
   <div class="badge-offline">● MODO TV 100% OFFLINE</div>
 </div>
@@ -289,8 +289,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="ctrl-group" id="scoreScopeGroup">
     <div class="ctrl-label">2. Situación del marcador</div>
     <div class="pill-group" id="scorePills">
-      <button class="pill active" data-val="NEUTRAL_CLOSE" onclick="setFilter('score','NEUTRAL_CLOSE')">Partido vivo (±1 gol)</button>
-      <button class="pill" data-val="ALL" onclick="setFilter('score','ALL')">Todo el partido</button>
+      <button class="pill active" data-val="ALL" onclick="setFilter('score','ALL')">Todo el partido</button>
+      <button class="pill" data-val="NEUTRAL_CLOSE" onclick="setFilter('score','NEUTRAL_CLOSE')">Partido vivo (±1 gol)</button>
       <button class="pill" data-val="TIED" onclick="setFilter('score','TIED')">Solo con empate</button>
     </div>
   </div>
@@ -322,9 +322,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="ctrl-label" style="margin-bottom:7px;">Cómo cambia el estilo del equipo cuando juega ≥60 min vs. &lt;30 min</div>
       <div class="style-strip" id="detailStyle"></div>
     </div>
-    <div class="ctrl-label" style="margin: 10px 0 7px;">Desglose de los 16 partidos (haz clic en una fila para ver el Momentum abajo)</div>
+    <div class="ctrl-label" style="margin: 10px 0 7px;">Desglose de los __N_MATCHES__ partidos (haz clic en una fila para ver el Momentum abajo)</div>
     <div class="match-filters" id="matchFilterPills">
-      <button class="pill active" data-mf="ALL" onclick="setMatchFilter('ALL')">Todos (16)</button>
+      <button class="pill active" data-mf="ALL" onclick="setMatchFilter('ALL')">Todos (__N_MATCHES__)</button>
       <button class="pill" data-mf="PLAYED" onclick="setMatchFilter('PLAYED')">Donde jugó</button>
       <button class="pill" data-mf="DNP" onclick="setMatchFilter('DNP')">Donde NO jugó</button>
       <button class="pill" data-mf="HOME" onclick="setMatchFilter('HOME')">Solo Casa</button>
@@ -355,7 +355,7 @@ const DATA = __DATA_JSON__;
 const state = {
   viewMode: "players",
   manpower: "11v11",
-  score: "NEUTRAL_CLOSE",
+  score: "ALL",
   selectedPlayer: "Ander Gorostidi",
   selectedDuo: null,
   matchFilter: "ALL",
@@ -808,8 +808,17 @@ def build_offline_tv_html(
         "matchMomentum": match_momentum,
         "matchIncidents": match_incidents,
     }
+    n_huesca_matches = int(p_matches_df["match_id"].nunique()) if not p_matches_df.empty else 0
+    min_r = int(p_matches_df["round_number"].min()) if not p_matches_df.empty else 1
+    max_r = int(p_matches_df["round_number"].max()) if not p_matches_df.empty else 1
+    round_range = f"J{min_r}–J{max_r}"
+
     json_blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    html = HTML_TEMPLATE.replace("__DATA_JSON__", json_blob)
+    html = (
+        HTML_TEMPLATE.replace("__DATA_JSON__", json_blob)
+        .replace("__ROUND_RANGE__", round_range)
+        .replace("__N_MATCHES__", str(n_huesca_matches))
+    )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(html, encoding="utf-8")
